@@ -246,4 +246,34 @@ mod tests {
         assert_eq!(waitlist.deregister(slot), Some(items[0]));
         assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 0);
     }
+
+    #[proptest]
+    fn waiting_count_tracks_pop_and_unoccupied_remove(a: u8, b: u8) {
+        let waitlist = Waitlist::new();
+        let s1 = waitlist.register();
+        let s2 = waitlist.register();
+
+        assert_eq!(waitlist.insert(s1, a), None);
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 1);
+        assert_eq!(waitlist.remove(s2), None);
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 1);
+
+        assert_eq!(waitlist.insert(s2, b), None);
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 2);
+
+        let popped1 = waitlist.pop();
+        assert!(popped1.is_some());
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 1);
+
+        let popped2 = waitlist.pop();
+        assert!(popped2.is_some());
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(waitlist.pop(), None);
+
+        let mut popped = [popped1.unwrap(), popped2.unwrap()];
+        let mut expected = [a, b];
+        popped.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(popped, expected);
+    }
 }
