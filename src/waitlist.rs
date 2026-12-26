@@ -1,4 +1,5 @@
 use crate::atomic::AtomicOption;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use crossbeam_utils::CachePadded;
 use derivative::Derivative;
 use slotmap::{DefaultKey, HopSlotMap};
@@ -11,6 +12,7 @@ pub(super) struct Slot(DefaultKey);
 #[derivative(Default(bound = "", new = "true"))]
 pub(super) struct Waitlist<T> {
     items: CachePadded<RwLock<HopSlotMap<DefaultKey, AtomicOption<T>>>>,
+    waiting: CachePadded<AtomicUsize>,
 }
 
 impl<T> Waitlist<T> {
@@ -25,19 +27,42 @@ impl<T> Waitlist<T> {
     }
 
     pub(super) fn deregister(&self, Slot(k): Slot) -> Option<T> {
-        self.items.write().remove(k).unwrap().into_inner()
+        let item = self.items.write().remove(k).unwrap().into_inner();
+        if item.is_some() {
+            self.waiting.fetch_sub(1, Ordering::Release);
+        }
+        item
     }
 
     pub(super) fn insert(&self, Slot(k): Slot, item: T) -> Option<T> {
-        self.items.read()[k].swap(item)
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let prev = self.items.read()[k].swap(item);
+        if prev.is_some() {
+            self.waiting.fetch_sub(1, Ordering::Release);
+        }
+        prev
     }
 
     pub(super) fn remove(&self, Slot(k): Slot) -> Option<T> {
-        self.items.read()[k].take()
+        if self.waiting.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let item = self.items.read()[k].take();
+        if item.is_some() {
+            self.waiting.fetch_sub(1, Ordering::Release);
+        }
+        item
     }
 
     pub(super) fn pop(&self) -> Option<T> {
-        self.items.read().values().find_map(AtomicOption::take)
+        if self.waiting.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let item = self.items.read().values().find_map(AtomicOption::take);
+        if item.is_some() {
+            self.waiting.fetch_sub(1, Ordering::Release);
+        }
+        item
     }
 }
 
@@ -168,17 +193,22 @@ mod tests {
         let waitlist = Arc::new(Waitlist::new());
 
         let items = rt.block_on(async {
-            try_join_all(iter::repeat(waitlist).enumerate().take(m).map(|(i, w)| {
-                spawn_blocking(move || {
-                    let slot = w.register();
-                    (i * n..(i + 1) * n)
-                        .flat_map(|j| match w.insert(slot, j) {
-                            None => w.pop(),
-                            item => item,
+            try_join_all(
+                iter::repeat(waitlist.clone())
+                    .enumerate()
+                    .take(m)
+                    .map(|(i, w)| {
+                        spawn_blocking(move || {
+                            let slot = w.register();
+                            (i * n..(i + 1) * n)
+                                .flat_map(|j| match w.insert(slot, j) {
+                                    None => w.pop(),
+                                    item => item,
+                                })
+                                .collect::<Vec<_>>()
                         })
-                        .collect::<Vec<_>>()
-                })
-            }))
+                    }),
+            )
             .await
         })?;
 
@@ -189,5 +219,61 @@ mod tests {
             .into_sorted_vec();
 
         assert_eq!(sorted, (0..m * n).collect::<Vec<_>>());
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 0);
+    }
+
+    #[proptest]
+    fn waiting_count_tracks_active_entries(#[any(size_range(1..=10).lift())] items: Vec<u8>) {
+        let waitlist = Waitlist::new();
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 0);
+
+        let slot = waitlist.register();
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(waitlist.remove(slot), None);
+        assert_eq!(waitlist.pop(), None);
+
+        for &item in &items {
+            waitlist.insert(slot, item);
+            assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 1);
+        }
+
+        assert_eq!(waitlist.remove(slot), items.last().copied());
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(waitlist.remove(slot), None);
+
+        waitlist.insert(slot, items[0]);
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 1);
+        assert_eq!(waitlist.deregister(slot), Some(items[0]));
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 0);
+    }
+
+    #[proptest]
+    fn waiting_count_tracks_pop_and_unoccupied_remove(a: u8, b: u8) {
+        let waitlist = Waitlist::new();
+        let s1 = waitlist.register();
+        let s2 = waitlist.register();
+
+        assert_eq!(waitlist.insert(s1, a), None);
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 1);
+        assert_eq!(waitlist.remove(s2), None);
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 1);
+
+        assert_eq!(waitlist.insert(s2, b), None);
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 2);
+
+        let popped1 = waitlist.pop();
+        assert!(popped1.is_some());
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 1);
+
+        let popped2 = waitlist.pop();
+        assert!(popped2.is_some());
+        assert_eq!(waitlist.waiting.load(Ordering::SeqCst), 0);
+        assert_eq!(waitlist.pop(), None);
+
+        let mut popped = [popped1.unwrap(), popped2.unwrap()];
+        let mut expected = [a, b];
+        popped.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(popped, expected);
     }
 }
